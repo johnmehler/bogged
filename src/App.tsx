@@ -1343,6 +1343,19 @@ export default function App() {
           onBackToLobby={handleBackToLobby}
         />
       )}
+
+      <footer className="byline-bar">
+        <span>
+          By{' '}
+          <a
+            href="https://www.johnmehler.io"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            John Mehler
+          </a>
+        </span>
+      </footer>
     </div>
   );
 }

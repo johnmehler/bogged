@@ -1022,6 +1022,38 @@ body {
   50% { opacity: 0.55; }
 }
 
+.byline-bar {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  width: 100%;
+  height: calc(28px + env(safe-area-inset-bottom, 0px));
+  padding: 0 16px env(safe-area-inset-bottom, 0px);
+  margin-top: auto;
+  box-sizing: border-box;
+  flex-shrink: 0;
+  background: #0a0c12;
+  border-top: 1px solid rgba(255, 255, 255, 0.1);
+  color: #9ca3af;
+  font-family: "Courier New", Courier, monospace;
+  font-size: 12px;
+  letter-spacing: 0.03em;
+  line-height: 1;
+}
+
+.byline-bar a {
+  color: #f3f4f6;
+  text-decoration: underline;
+  text-decoration-color: rgba(243, 244, 246, 0.45);
+  text-underline-offset: 2px;
+  transition: color 0.15s ease, text-decoration-color 0.15s ease;
+}
+
+.byline-bar a:hover {
+  color: #ffffff;
+  text-decoration-color: #ffffff;
+}
+
 .boggle-grid-wrap {
   position: relative;
   width: 100%;
