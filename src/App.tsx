@@ -49,6 +49,7 @@ import { MarketTicker } from './components/MarketTicker';
 import { BoggleBoard } from './components/BoggleBoard';
 import { PlayerCard } from './components/PlayerCard';
 import { MatchSummaryModal } from './components/MatchSummaryModal';
+import { metrics } from './lib/metrics';
 
 function getRoomWsUrl(roomId: string, opts?: { twin?: TwinId; token?: string }): string {
   const base =
@@ -91,6 +92,8 @@ export default function App() {
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', darkMode ? 'dark' : 'light');
   }, [darkMode]);
+
+  useEffect(() => metrics.initLifecycle(), []);
 
   // Online room state
   const [joinCode, setJoinCode] = useState('');
@@ -228,8 +231,15 @@ export default function App() {
         },
       ]);
       setScreen('playing');
+      metrics.startRun({
+        gameMode: selectedMode,
+        boardSize,
+        raceLength,
+        difficulty: selectedMode === 'ai' ? difficulty : null,
+        myTwin,
+      });
     },
-    [boardSize, raceLength, myTwin, cleanupWs]
+    [boardSize, raceLength, myTwin, difficulty, cleanupWs]
   );
 
   const connectRoomSocket = useCallback(
@@ -360,6 +370,13 @@ export default function App() {
             },
           ]);
           setScreen('playing');
+          metrics.startRun({
+            gameMode: 'online',
+            boardSize,
+            raceLength,
+            difficulty: null,
+            myTwin,
+          });
         } else if (msg.type === 'room_joined') {
           const assignedTwin: TwinId = msg.twin;
           const oppTwin: TwinId = assignedTwin === 'igor' ? 'grichka' : 'igor';
@@ -396,6 +413,13 @@ export default function App() {
             },
           ]);
           setScreen('playing');
+          metrics.startRun({
+            gameMode: 'online',
+            boardSize: msg.size,
+            raceLength: msg.raceLength,
+            difficulty: null,
+            myTwin: assignedTwin,
+          });
         } else if (msg.type === 'room_sync') {
           const assignedTwin: TwinId = msg.twin;
           const oppTwin: TwinId = assignedTwin === 'igor' ? 'grichka' : 'igor';
@@ -465,6 +489,13 @@ export default function App() {
           setWinner(null);
           matchStartedAtRef.current = msg.startedAt || Date.now();
           setElapsedSeconds(0);
+          metrics.startRun({
+            gameMode: 'online',
+            boardSize,
+            raceLength,
+            difficulty: null,
+            myTwin,
+          });
         } else if (msg.type === 'opponent_status') {
           setOppStatus(msg.status === 'reconnecting' ? 'reconnecting' : 'connected');
           if (msg.status === 'reconnecting') {
@@ -830,6 +861,18 @@ export default function App() {
       sound.bogged();
     }
   }, [screen, isTimedMode, mode, board, winner, isCountingDown, now, durationSeconds, player1.twin, player2?.twin]);
+
+  useEffect(() => {
+    if (screen !== 'playing' || !winner || !board) return;
+    metrics.endRun({
+      winner,
+      playerWon: mode === 'solo' ? true : winner === 'draw' ? null : winner === player1.twin,
+      playerScore: player1.score,
+      opponentScore: player2 ? player2.score : null,
+      wordsFound: player1.words.length,
+      durationSeconds: isTimedMode ? durationSeconds : elapsedSeconds,
+    });
+  }, [screen, winner, board, mode, player1.twin, player1.score, player1.words.length, player2, isTimedMode, durationSeconds, elapsedSeconds]);
 
   const handlePlayAgain = () => {
     if (mode === 'online' && wsRef.current?.readyState === WebSocket.OPEN) {
