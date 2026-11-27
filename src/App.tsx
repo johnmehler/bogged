@@ -695,96 +695,96 @@ export default function App() {
       if (!board || winner) return;
       const word = rawWord.toUpperCase();
 
-        if (word.length < 4) {
-          setFeedback({ text: `${word} — too short (min 4)`, type: 'err' });
-          sound.wordRejected();
-          return;
-        }
+      if (word.length < 4) {
+        setFeedback({ text: `${word} — too short (min 4)`, type: 'err' });
+        sound.wordRejected();
+        return;
+      }
 
-        if (player1.words.some((w) => w.word === word)) {
-          setFeedback({ text: `${word} — already injected`, type: 'err' });
-          sound.wordRejected();
-          return;
-        }
+      if (player1.words.some((w) => w.word === word)) {
+        setFeedback({ text: `${word} — already injected`, type: 'err' });
+        sound.wordRejected();
+        return;
+      }
 
-        if (!board.validWords.has(word)) {
-          setFeedback({ text: `${word} — not in Quantum Lexicon`, type: 'err' });
-          sound.wordRejected();
-          return;
-        }
+      if (!board.validWords.has(word)) {
+        setFeedback({ text: `${word} — not in Quantum Lexicon`, type: 'err' });
+        sound.wordRejected();
+        return;
+      }
 
-        const { points, basePoints, bonuses } = scoreWordOnBoard(
-          word,
-          path,
-          board.tiles
+      const { points, basePoints, bonuses } = scoreWordOnBoard(
+        word,
+        path,
+        board.tiles
+      );
+
+      const maxPoints = mode === 'solo' ? board.targetScore : board.totalAvailablePoints;
+      const t = Date.now();
+      const prevStage = getSurgeryStage(player1.score / maxPoints);
+      const nextScore = player1.score + points;
+      const nextStage = getSurgeryStage(nextScore / maxPoints);
+
+      const newFound: FoundWord = {
+        word,
+        points,
+        basePoints,
+        bonuses,
+        path,
+        timestamp: t,
+        by: player1.twin,
+      };
+
+      setPlayer1((prev) => ({
+        ...prev,
+        score: nextScore,
+        words: [newFound, ...prev.words],
+        lastSurgeAt: t,
+        onPhoneUntil:
+          bonuses.length > 0 || word.length >= 5 ? t + 2500 : prev.onPhoneUntil,
+      }));
+
+      if (bonuses.length > 0) {
+        sound.phoneCall();
+        setFeedback({
+          text: `${word} +${points} pts (${bonuses.join(' • ')})`,
+          type: 'lore',
+        });
+        pushLore(
+          'LORE SURGE',
+          `${word} triggered ${bonuses.join(' + ')} (+${points} pts)!`,
+          'emerald'
         );
+      } else {
+        sound.wordAccepted(points);
+        setFeedback({ text: `${word} +${points} pts`, type: 'ok' });
+      }
 
-        const maxPoints = mode === 'solo' ? board.targetScore : board.totalAvailablePoints;
-        const t = Date.now();
-        const prevStage = getSurgeryStage(player1.score / maxPoints);
-        const nextScore = player1.score + points;
-        const nextStage = getSurgeryStage(nextScore / maxPoints);
+      if (nextStage.level > prevStage.level) {
+        sound.surgeryUpgrade();
+        pushLore(
+          `SURGERY STAGE ${nextStage.level}`,
+          `${nextStage.name}: ${nextStage.procedure}`,
+          'cyan'
+        );
+      }
 
-        const newFound: FoundWord = {
-          word,
-          points,
-          basePoints,
-          bonuses,
-          path,
-          timestamp: t,
-          by: player1.twin,
-        };
-
-        setPlayer1((prev) => ({
-          ...prev,
-          score: nextScore,
-          words: [newFound, ...prev.words],
-          lastSurgeAt: t,
-          onPhoneUntil:
-            bonuses.length > 0 || word.length >= 5 ? t + 2500 : prev.onPhoneUntil,
-        }));
-
-        if (bonuses.length > 0) {
-          sound.phoneCall();
-          setFeedback({
-            text: `${word} +${points} pts (${bonuses.join(' • ')})`,
-            type: 'lore',
-          });
-          pushLore(
-            'LORE SURGE',
-            `${word} triggered ${bonuses.join(' + ')} (+${points} pts)!`,
-            'emerald'
-          );
+      // Send over WebSocket if online (or queue if briefly reconnecting)
+      if (mode === 'online') {
+        const payload = { type: 'submit_word', word, points, bonuses };
+        if (wsRef.current?.readyState === WebSocket.OPEN) {
+          wsRef.current.send(JSON.stringify(payload));
         } else {
-          sound.wordAccepted(points);
-          setFeedback({ text: `${word} +${points} pts`, type: 'ok' });
+          pendingWordsRef.current.push({ word, points, bonuses });
         }
+      }
 
-        if (nextStage.level > prevStage.level) {
-          sound.surgeryUpgrade();
-          pushLore(
-            `SURGERY STAGE ${nextStage.level}`,
-            `${nextStage.name}: ${nextStage.procedure}`,
-            'cyan'
-          );
-        }
-
-        // Send over WebSocket if online (or queue if briefly reconnecting)
-        if (mode === 'online') {
-          const payload = { type: 'submit_word', word, points, bonuses };
-          if (wsRef.current?.readyState === WebSocket.OPEN) {
-            wsRef.current.send(JSON.stringify(payload));
-          } else {
-            pendingWordsRef.current.push({ word, points, bonuses });
-          }
-        }
-
-        if (mode === 'solo' && nextScore >= board.targetScore) {
-          setWinner(player1.twin);
-          sound.victory();
-        }
-      },
-      [board, winner, player1, mode, pushLore]
+      if (mode === 'solo' && nextScore >= board.targetScore) {
+        setWinner(player1.twin);
+        sound.victory();
+      }
+    },
+    [board, winner, player1, mode, pushLore]
   );
 
   const isTimedMode = mode !== 'solo';
@@ -875,13 +875,12 @@ export default function App() {
           {mode === 'online' && (screen === 'waiting' || screen === 'playing') && (
             <div className="hud-pill text-xs">
               <span
-                className={`inline-block w-2 h-2 rounded-full mr-1.5 ${
-                  wsState === 'connected'
+                className={`inline-block w-2 h-2 rounded-full mr-1.5 ${wsState === 'connected'
                     ? 'bg-emerald-400'
                     : wsState === 'reconnecting' || wsState === 'connecting'
                       ? 'bg-amber-400 animate-pulse'
                       : 'bg-rose-400'
-                }`}
+                  }`}
               />
               <span className="text-slate-300">
                 {wsState === 'connected'
@@ -903,11 +902,10 @@ export default function App() {
                 <strong className="text-emerald-400">{maxBoggedPoints} pts</strong>
               </div>
               <div
-                className={`hud-pill font-mono ${
-                  isTimedMode && !isCountingDown && remainingSeconds <= 15
+                className={`hud-pill font-mono ${isTimedMode && !isCountingDown && remainingSeconds <= 15
                     ? 'text-rose-400 border-rose-500/40'
                     : ''
-                }`}
+                  }`}
               >
                 {isTimedMode ? formatTime(remainingSeconds) : formatTime(elapsedSeconds)}
               </div>
@@ -1178,8 +1176,38 @@ export default function App() {
             now={now}
           />
 
-          {/* Center: Boggle Board + Lore Feed */}
+          {/* Center: Timer + Boggle Board + Lore Feed */}
           <div className="center-column">
+            {isTimedMode && (() => {
+              const exactRemainingMs =
+                isCountingDown
+                  ? durationSeconds * 1000
+                  : winner
+                    ? 0
+                    : matchStartedAtRef.current
+                      ? Math.max(0, matchStartedAtRef.current + durationSeconds * 1000 - now)
+                      : remainingSeconds * 1000;
+              const pctLeft = Math.max(0, Math.min(100, (exactRemainingMs / (durationSeconds * 1000)) * 100));
+              const urgencyClass =
+                !isCountingDown && remainingSeconds <= 15
+                  ? 'timer-urgent'
+                  : !isCountingDown && remainingSeconds <= 30
+                    ? 'timer-warn'
+                    : '';
+              return (
+                <div className={`timed-banner ${urgencyClass}`}>
+                  <div className="timed-banner-top">
+                    <span className="timed-banner-label">
+                      {isCountingDown ? 'GET READY' : winner ? 'TIME UP' : 'TIME REMAINING'}
+                    </span>
+                    <span className="timed-banner-clock">{formatTime(remainingSeconds)}</span>
+                  </div>
+                  <div className="timed-bar-bg">
+                    <div className="timed-bar-fill" style={{ width: `${pctLeft}%` }} />
+                  </div>
+                </div>
+              );
+            })()}
             <BoggleBoard
               tiles={board.tiles}
               size={board.size}
