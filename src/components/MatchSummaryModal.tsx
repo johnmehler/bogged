@@ -1,14 +1,15 @@
 import React from 'react';
 import { Award, RefreshCw, Skull, Terminal } from 'lucide-react';
-import type { BoardData, GameMode, PlayerState, TwinId } from '../game/types';
+import type { BoardData, GameMode, MatchWinner, PlayerState } from '../game/types';
 import { BogdanoffAvatar } from './BogdanoffAvatar';
 
 interface MatchSummaryModalProps {
   mode: GameMode;
   board: BoardData;
+  maxPoints: number;
   player1: PlayerState;
   player2: PlayerState | null;
-  winner: TwinId | null;
+  winner: MatchWinner | null;
   elapsedSeconds: number;
   onPlayAgain: () => void;
   onBackToLobby: () => void;
@@ -17,6 +18,7 @@ interface MatchSummaryModalProps {
 export const MatchSummaryModal: React.FC<MatchSummaryModalProps> = ({
   mode,
   board,
+  maxPoints,
   player1,
   player2,
   winner,
@@ -56,6 +58,18 @@ export const MatchSummaryModal: React.FC<MatchSummaryModalProps> = ({
                 </p>
               </div>
             </div>
+          ) : winner === 'draw' ? (
+            <div className="flex items-center gap-3 text-amber-400">
+              <Award size={28} />
+              <div>
+                <h2 className="text-2xl font-bold tracking-tight">
+                  QUANTUM STALEMATE (DRAW)
+                </h2>
+                <p className="text-xs text-slate-400">
+                  Tied at {player1.score} pts after {timeStr} • Both twins remain bogged
+                </p>
+              </div>
+            </div>
           ) : p1Won ? (
             <div className="flex items-center gap-3 text-emerald-400">
               <Award size={28} />
@@ -64,7 +78,7 @@ export const MatchSummaryModal: React.FC<MatchSummaryModalProps> = ({
                   YOU BOGGED {player2?.name.toUpperCase()}!
                 </h2>
                 <p className="text-xs text-slate-400">
-                  Maximum surgery reached in {timeStr} • Crab-17 protocol complete
+                  Time expired ({timeStr}) • {player1.score} vs {player2?.score ?? 0} pts ({board.totalAvailablePoints} avail)
                 </p>
               </div>
             </div>
@@ -76,7 +90,7 @@ export const MatchSummaryModal: React.FC<MatchSummaryModalProps> = ({
                   GET BOGGED! {player2?.name.toUpperCase()} DUMPED YOU
                 </h2>
                 <p className="text-xs text-slate-400">
-                  Rival reached {board.targetScore} pts in {timeStr} • Vitalik hung up
+                  Time expired ({timeStr}) • {player2?.score ?? 0} vs {player1.score} pts • Vitalik hung up
                 </p>
               </div>
             </div>
@@ -88,9 +102,9 @@ export const MatchSummaryModal: React.FC<MatchSummaryModalProps> = ({
           <div className="summary-twin-box">
             <BogdanoffAvatar
               twin={player1.twin}
-              progress={player1.score / board.targetScore}
+              progress={maxPoints > 0 ? Math.min(1, player1.score / maxPoints) : 0}
               isWinner={winner === player1.twin}
-              isBogged={mode !== 'solo' && winner !== null && winner !== player1.twin}
+              isBogged={mode !== 'solo' && winner !== null && winner !== 'draw' && winner !== player1.twin}
               compact
             />
             <div className="text-sm font-bold mt-2">{player1.name}</div>
@@ -103,9 +117,9 @@ export const MatchSummaryModal: React.FC<MatchSummaryModalProps> = ({
             <div className="summary-twin-box">
               <BogdanoffAvatar
                 twin={player2.twin}
-                progress={player2.score / board.targetScore}
+                progress={maxPoints > 0 ? Math.min(1, player2.score / maxPoints) : 0}
                 isWinner={winner === player2.twin}
-                isBogged={winner !== null && winner !== player2.twin}
+                isBogged={winner !== null && winner !== 'draw' && winner !== player2.twin}
                 compact
               />
               <div className="text-sm font-bold mt-2">{player2.name}</div>

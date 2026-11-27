@@ -6,7 +6,14 @@ export interface Env {
 }
 
 type TwinId = 'igor' | 'grichka';
+type MatchWinner = TwinId | 'draw';
 type RaceLength = 'quick' | 'standard' | 'quantum';
+
+const RACE_DURATION_MS: Record<RaceLength, number> = {
+  quick: 60_000,
+  standard: 120_000,
+  quantum: 180_000,
+};
 
 interface StoredWord {
   word: string;
@@ -33,8 +40,9 @@ interface RoomState {
   players: Partial<Record<TwinId, PlayerSlot>>;
   scores: { igor: number; grichka: number };
   words: { igor: StoredWord[]; grichka: StoredWord[] };
-  winner: TwinId | null;
+  winner: MatchWinner | null;
   startedAt: number | null;
+  durationMs: number;
   createdAt: number;
 }
 
@@ -45,6 +53,7 @@ interface SocketAttachment {
 
 const RECONNECT_GRACE_MS = 30_000;
 const ROOM_IDLE_TTL_MS = 60 * 60 * 1000;
+const COUNTDOWN_MS = 3000;
 
 function generateRoomCode(): string {
   const prefixes = ['BOG', 'CRB', 'QTM', 'CHIN', 'DUMP', 'PUMP'];
@@ -78,6 +87,42 @@ export class BoggedRoom extends DurableObject<Env> {
         // Ignore sockets that are already closing
       }
     }
+  }
+
+  private async scheduleNextAlarm(room: RoomState): Promise<void> {
+    const deadlines: number[] = [];
+    if (!room.winner && room.startedAt) {
+      deadlines.push(room.startedAt + room.durationMs);
+    }
+    for (const twin of ['igor', 'grichka'] as TwinId[]) {
+      const slot = room.players[twin];
+      if (slot && !slot.connected && slot.disconnectedAt) {
+        deadlines.push(slot.disconnectedAt + RECONNECT_GRACE_MS);
+      }
+    }
+    if (deadlines.length > 0) {
+      await this.ctx.storage.setAlarm(Math.min(...deadlines));
+    }
+  }
+
+  private finalizeMatchIfExpired(room: RoomState, now = Date.now()): boolean {
+    if (room.winner || !room.startedAt) return false;
+    if (now < room.startedAt + room.durationMs - 250) return false;
+
+    const winner: MatchWinner =
+      room.scores.igor > room.scores.grichka
+        ? 'igor'
+        : room.scores.grichka > room.scores.igor
+          ? 'grichka'
+          : 'draw';
+
+    room.winner = winner;
+    this.broadcast({
+      type: 'match_over',
+      winner,
+      scores: room.scores,
+    });
+    return true;
   }
 
   private sendErrorAndClose(server: WebSocket, message: string): void {
@@ -117,10 +162,11 @@ export class BoggedRoom extends DurableObject<Env> {
         targetScore: number;
       };
 
+      const raceLength: RaceLength = body.raceLength || 'standard';
       const room: RoomState = {
         id: body.roomId,
         size: body.size || 4,
-        raceLength: body.raceLength || 'standard',
+        raceLength,
         letters: body.letters,
         crabIndex: body.crabIndex,
         quantumIndex: body.quantumIndex,
@@ -130,6 +176,7 @@ export class BoggedRoom extends DurableObject<Env> {
         words: { igor: [], grichka: [] },
         winner: null,
         startedAt: null,
+        durationMs: RACE_DURATION_MS[raceLength] ?? 120_000,
         createdAt: Date.now(),
       };
 
@@ -239,12 +286,13 @@ export class BoggedRoom extends DurableObject<Env> {
       const token = crypto.randomUUID();
       room.players[guestTwin] = { token, connected: true, disconnectedAt: null };
       if (!room.startedAt) {
-        room.startedAt = Date.now();
+        room.startedAt = Date.now() + COUNTDOWN_MS;
       }
 
       this.ctx.acceptWebSocket(server, [guestTwin]);
       server.serializeAttachment({ twin: guestTwin, token } satisfies SocketAttachment);
       await this.saveRoom(room);
+      await this.scheduleNextAlarm(room);
 
       server.send(
         JSON.stringify({
@@ -300,6 +348,11 @@ export class BoggedRoom extends DurableObject<Env> {
 
     if (data.type === 'submit_word') {
       if (room.winner) return;
+      if (room.startedAt && Date.now() < room.startedAt - 300) return;
+      if (this.finalizeMatchIfExpired(room)) {
+        await this.saveRoom(room);
+        return;
+      }
 
       const word = String(data.word || '').toUpperCase().trim();
       const points = Number(data.points || 0);
@@ -335,15 +388,6 @@ export class BoggedRoom extends DurableObject<Env> {
         ws
       );
 
-      if (room.scores[twin] >= room.targetScore) {
-        room.winner = twin;
-        this.broadcast({
-          type: 'match_over',
-          winner: twin,
-          scores: room.scores,
-        });
-      }
-
       await this.saveRoom(room);
       return;
     }
@@ -356,9 +400,10 @@ export class BoggedRoom extends DurableObject<Env> {
       room.scores = { igor: 0, grichka: 0 };
       room.words = { igor: [], grichka: [] };
       room.winner = null;
-      room.startedAt = Date.now();
+      room.startedAt = Date.now() + COUNTDOWN_MS;
 
       await this.saveRoom(room);
+      await this.scheduleNextAlarm(room);
 
       this.broadcast({
         type: 'rematch_start',
@@ -406,7 +451,7 @@ export class BoggedRoom extends DurableObject<Env> {
     await this.saveRoom(room);
 
     this.broadcast({ type: 'opponent_status', status: 'reconnecting' }, ws);
-    await this.ctx.storage.setAlarm(Date.now() + RECONNECT_GRACE_MS);
+    await this.scheduleNextAlarm(room);
   }
 
   async webSocketError(ws: WebSocket): Promise<void> {
@@ -418,7 +463,7 @@ export class BoggedRoom extends DurableObject<Env> {
     if (!room) return;
 
     const now = Date.now();
-    let changed = false;
+    let changed = this.finalizeMatchIfExpired(room, now);
 
     for (const twin of ['igor', 'grichka'] as TwinId[]) {
       const slot = room.players[twin];
@@ -431,25 +476,55 @@ export class BoggedRoom extends DurableObject<Env> {
 
     if (Object.keys(room.players).length === 0) {
       await this.ctx.storage.deleteAll();
-    } else if (changed) {
-      await this.saveRoom(room);
+    } else {
+      if (changed) {
+        await this.saveRoom(room);
+      }
+      await this.scheduleNextAlarm(room);
     }
   }
+}
+
+const ALLOWED_ORIGINS = new Set([
+  'https://bogged.johnmehler.io',
+  'https://bogged.bogged.workers.dev',
+  'http://localhost:5173',
+  'http://127.0.0.1:5173',
+]);
+
+function corsHeaders(request: Request): Record<string, string> {
+  const origin = request.headers.get('Origin') || '';
+  const allowOrigin =
+    ALLOWED_ORIGINS.has(origin) || origin.endsWith('.vercel.app')
+      ? origin
+      : 'https://bogged.johnmehler.io';
+  return {
+    'Access-Control-Allow-Origin': allowOrigin,
+    'Access-Control-Allow-Methods': 'POST, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type',
+    'Vary': 'Origin',
+  };
 }
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
 
+    // CORS preflight for cross-origin frontend (e.g. bogged.johnmehler.io on Vercel)
+    if (request.method === 'OPTIONS' && url.pathname === '/api/rooms') {
+      return new Response(null, { status: 204, headers: corsHeaders(request) });
+    }
+
     // Create a new room and reserve a unique room code
     if (request.method === 'POST' && url.pathname === '/api/rooms') {
+      const headers = { 'content-type': 'application/json', ...corsHeaders(request) };
       let body: Record<string, unknown>;
       try {
         body = (await request.json()) as Record<string, unknown>;
       } catch {
         return new Response(JSON.stringify({ error: 'Invalid JSON payload' }), {
           status: 400,
-          headers: { 'content-type': 'application/json' },
+          headers,
         });
       }
 
@@ -469,14 +544,14 @@ export default {
         if (initResp.ok) {
           return new Response(JSON.stringify({ roomId }), {
             status: 201,
-            headers: { 'content-type': 'application/json' },
+            headers,
           });
         }
       }
 
       return new Response(JSON.stringify({ error: 'Could not allocate room code' }), {
         status: 503,
-        headers: { 'content-type': 'application/json' },
+        headers,
       });
     }
 

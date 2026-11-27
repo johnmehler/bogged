@@ -4,10 +4,12 @@
   "version": "0.0.0",
   "type": "module",
   "scripts": {
-    "dev": "concurrently \"npm:dev:ws\" \"npm:dev:vite\"",
+    "dev": "concurrently \"npm:dev:cf\" \"npm:dev:vite\"",
     "dev:vite": "vite",
+    "dev:cf": "wrangler dev --port 8787",
     "dev:ws": "tsx server/ws-server.ts",
     "build": "tsc && vite build",
+    "deploy": "npm run build && wrangler deploy",
     "preview": "vite preview",
     "benchmark:ai": "tsx scripts/benchmark-ai.ts"
   },

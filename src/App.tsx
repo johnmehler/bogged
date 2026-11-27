@@ -13,16 +13,18 @@ import {
   VolumeX,
   Zap,
 } from 'lucide-react';
-import type {
-  BoardData,
-  BoardSize,
-  Difficulty,
-  FoundWord,
-  GameMode,
-  LoreEvent,
-  PlayerState,
-  RaceLength,
-  TwinId,
+import {
+  RACE_DURATION_SECONDS,
+  type BoardData,
+  type BoardSize,
+  type Difficulty,
+  type FoundWord,
+  type GameMode,
+  type LoreEvent,
+  type MatchWinner,
+  type PlayerState,
+  type RaceLength,
+  type TwinId,
 } from './game/types';
 import {
   buildBoardFromPayload,
@@ -48,7 +50,21 @@ import { BoggleBoard } from './components/BoggleBoard';
 import { PlayerCard } from './components/PlayerCard';
 import { MatchSummaryModal } from './components/MatchSummaryModal';
 
-const WS_URL = 'ws://localhost:8081';
+function getRoomWsUrl(roomId: string, opts?: { twin?: TwinId; token?: string }): string {
+  const base =
+    import.meta.env.VITE_WS_URL ||
+    `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.host}/ws`;
+  const url = new URL(base, window.location.href);
+  url.searchParams.set('roomId', roomId);
+  if (opts?.twin) url.searchParams.set('twin', opts.twin);
+  if (opts?.token) url.searchParams.set('token', opts.token);
+  return url.toString();
+}
+
+function getApiUrl(path: string): string {
+  const base = import.meta.env.VITE_API_URL || '';
+  return `${base}${path}`;
+}
 
 function createInitialPlayer(twin: TwinId, label?: string): PlayerState {
   return {
@@ -80,13 +96,22 @@ export default function App() {
   const [joinCode, setJoinCode] = useState('');
   const [roomCode, setRoomCode] = useState<string | null>(null);
   const [wsError, setWsError] = useState<string | null>(null);
+  const [wsState, setWsState] = useState<'idle' | 'connecting' | 'connected' | 'reconnecting'>('idle');
+  const [oppStatus, setOppStatus] = useState<'connected' | 'reconnecting'>('connected');
   const wsRef = useRef<WebSocket | null>(null);
+  const reconnectMetaRef = useRef<{ roomId: string; token: string; twin: TwinId } | null>(null);
+  const reconnectTimerRef = useRef<number | null>(null);
+  const heartbeatTimerRef = useRef<number | null>(null);
+  const pongTimeoutRef = useRef<number | null>(null);
+  const intentionalCloseRef = useRef(false);
+  const pendingWordsRef = useRef<Array<{ word: string; points: number; bonuses: string[] }>>([]);
+  const matchStartedAtRef = useRef<number | null>(null);
 
   // Active game state
   const [board, setBoard] = useState<BoardData | null>(null);
   const [player1, setPlayer1] = useState<PlayerState>(createInitialPlayer('igor'));
   const [player2, setPlayer2] = useState<PlayerState | null>(null);
-  const [winner, setWinner] = useState<TwinId | null>(null);
+  const [winner, setWinner] = useState<MatchWinner | null>(null);
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [now, setNow] = useState(() => Date.now());
   const [feedback, setFeedback] = useState<{
@@ -111,13 +136,19 @@ export default function App() {
     []
   );
 
-  // Ticker for animations & elapsed timer
+  // Ticker for animations, countdown & elapsed timer
   useEffect(() => {
     if (screen !== 'playing') return;
-    const animTimer = window.setInterval(() => setNow(Date.now()), 250);
+    const animTimer = window.setInterval(() => setNow(Date.now()), 100);
     const secTimer = window.setInterval(() => {
-      setElapsedSeconds((s) => (winner ? s : s + 1));
-    }, 1000);
+      if (winner) return;
+      if (matchStartedAtRef.current) {
+        const diff = Date.now() - matchStartedAtRef.current;
+        setElapsedSeconds(diff > 0 ? Math.floor(diff / 1000) : 0);
+      } else {
+        setElapsedSeconds((s) => s + 1);
+      }
+    }, 250);
     return () => {
       clearInterval(animTimer);
       clearInterval(secTimer);
@@ -129,13 +160,42 @@ export default function App() {
     setMuted(!muted);
   };
 
+  const clearWsTimers = useCallback(() => {
+    if (reconnectTimerRef.current !== null) {
+      clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
+    }
+    if (heartbeatTimerRef.current !== null) {
+      clearInterval(heartbeatTimerRef.current);
+      heartbeatTimerRef.current = null;
+    }
+    if (pongTimeoutRef.current !== null) {
+      clearTimeout(pongTimeoutRef.current);
+      pongTimeoutRef.current = null;
+    }
+  }, []);
+
   const cleanupWs = useCallback(() => {
+    intentionalCloseRef.current = true;
+    clearWsTimers();
+    reconnectMetaRef.current = null;
+    pendingWordsRef.current = [];
+    matchStartedAtRef.current = null;
     if (wsRef.current) {
-      wsRef.current.close();
+      if (wsRef.current.readyState === WebSocket.OPEN) {
+        try {
+          wsRef.current.send(JSON.stringify({ type: 'leave_room' }));
+        } catch {
+          // Ignore
+        }
+      }
+      wsRef.current.close(1000, 'Left room');
       wsRef.current = null;
     }
     setRoomCode(null);
-  }, []);
+    setWsState('idle');
+    setOppStatus('connected');
+  }, [clearWsTimers]);
 
   const startLocalGame = useCallback(
     (selectedMode: 'solo' | 'ai') => {
@@ -154,6 +214,8 @@ export default function App() {
           : null
       );
       setWinner(null);
+      matchStartedAtRef.current = Date.now() + 3000;
+      setNow(Date.now());
       setElapsedSeconds(0);
       setFeedback(null);
       setLoreFeed([
@@ -170,8 +232,257 @@ export default function App() {
     [boardSize, raceLength, myTwin, cleanupWs]
   );
 
+  const connectRoomSocket = useCallback(
+    (
+      targetRoomId: string,
+      opts?: {
+        twin?: TwinId;
+        token?: string;
+        localBoard?: BoardData;
+        attempt?: number;
+      }
+    ) => {
+      clearWsTimers();
+      intentionalCloseRef.current = false;
+      const attempt = opts?.attempt ?? 0;
+      setWsState(attempt > 0 ? 'reconnecting' : 'connecting');
+
+      const ws = new WebSocket(
+        getRoomWsUrl(targetRoomId, { twin: opts?.twin, token: opts?.token })
+      );
+      wsRef.current = ws;
+
+      const flushPendingWords = () => {
+        if (ws.readyState !== WebSocket.OPEN || pendingWordsRef.current.length === 0) return;
+        const queued = pendingWordsRef.current.splice(0);
+        for (const item of queued) {
+          ws.send(JSON.stringify({ type: 'submit_word', ...item }));
+        }
+      };
+
+      ws.onopen = () => {
+        setWsState('connected');
+        setWsError(null);
+        // Heartbeat: edge auto-responds 'pong' without waking the Durable Object
+        heartbeatTimerRef.current = window.setInterval(() => {
+          if (ws.readyState !== WebSocket.OPEN) return;
+          try {
+            ws.send('ping');
+            if (pongTimeoutRef.current !== null) clearTimeout(pongTimeoutRef.current);
+            pongTimeoutRef.current = window.setTimeout(() => {
+              // Stale connection; force close to trigger auto-reconnect
+              ws.close(4000, 'Heartbeat timeout');
+            }, 10_000);
+          } catch {
+            // Ignore
+          }
+        }, 20_000);
+      };
+
+      ws.onerror = () => {
+        if (attempt === 0 && !reconnectMetaRef.current) {
+          setWsError('Could not connect to Quantum Relay.');
+        }
+      };
+
+      ws.onclose = (evt) => {
+        if (heartbeatTimerRef.current !== null) {
+          clearInterval(heartbeatTimerRef.current);
+          heartbeatTimerRef.current = null;
+        }
+        if (pongTimeoutRef.current !== null) {
+          clearTimeout(pongTimeoutRef.current);
+          pongTimeoutRef.current = null;
+        }
+
+        const meta = reconnectMetaRef.current;
+        if (!intentionalCloseRef.current && meta && evt.code !== 1000 && evt.code !== 1008) {
+          if (attempt < 10) {
+            const delay = Math.min(500 * Math.pow(2, attempt), 5000);
+            setWsState('reconnecting');
+            reconnectTimerRef.current = window.setTimeout(() => {
+              connectRoomSocket(meta.roomId, {
+                twin: meta.twin,
+                token: meta.token,
+                attempt: attempt + 1,
+              });
+            }, delay);
+          } else {
+            setWsState('idle');
+            setWsError('Lost connection to Quantum Relay.');
+          }
+        } else {
+          setWsState('idle');
+        }
+      };
+
+      ws.onmessage = (evt) => {
+        if (evt.data === 'pong') {
+          if (pongTimeoutRef.current !== null) {
+            clearTimeout(pongTimeoutRef.current);
+            pongTimeoutRef.current = null;
+          }
+          return;
+        }
+
+        const msg = JSON.parse(evt.data);
+
+        if (msg.type === 'error') {
+          setWsError(msg.message);
+          cleanupWs();
+        } else if (msg.type === 'room_created') {
+          reconnectMetaRef.current = {
+            roomId: msg.roomId,
+            token: msg.token,
+            twin: msg.twin,
+          };
+          if (opts?.localBoard) {
+            setBoard(opts.localBoard);
+          }
+          setRoomCode(msg.roomId);
+          setPlayer1(createInitialPlayer(msg.twin));
+          const oppTwin: TwinId = msg.twin === 'igor' ? 'grichka' : 'igor';
+          setPlayer2(createInitialPlayer(oppTwin));
+          setWinner(null);
+          setElapsedSeconds(0);
+          matchStartedAtRef.current = null;
+          setScreen('waiting');
+        } else if (msg.type === 'opponent_joined') {
+          matchStartedAtRef.current = msg.startedAt || Date.now();
+          setOppStatus('connected');
+          setLoreFeed([
+            {
+              id: 'opp-join',
+              title: 'TWIN CONNECTED',
+              message: `${msg.opponentTwin.toUpperCase()} has entered the Quantum Chamber.`,
+              tone: 'cyan',
+              timestamp: Date.now(),
+            },
+          ]);
+          setScreen('playing');
+        } else if (msg.type === 'room_joined') {
+          const assignedTwin: TwinId = msg.twin;
+          const oppTwin: TwinId = assignedTwin === 'igor' ? 'grichka' : 'igor';
+          reconnectMetaRef.current = {
+            roomId: msg.roomId,
+            token: msg.token,
+            twin: assignedTwin,
+          };
+          const built = buildBoardFromPayload(
+            msg.letters,
+            msg.size,
+            msg.crabIndex,
+            msg.quantumIndex,
+            msg.raceLength
+          );
+          setMyTwin(assignedTwin);
+          setBoardSize(msg.size);
+          setRaceLength(msg.raceLength);
+          setBoard(built);
+          setRoomCode(msg.roomId);
+          setPlayer1(createInitialPlayer(assignedTwin));
+          setPlayer2(createInitialPlayer(oppTwin));
+          setWinner(null);
+          matchStartedAtRef.current = msg.startedAt || Date.now();
+          setElapsedSeconds(0);
+          setOppStatus('connected');
+          setLoreFeed([
+            {
+              id: 'joined',
+              title: `ROOM ${msg.roomId}`,
+              message: `Assigned ${assignedTwin.toUpperCase()}. Race to ${built.targetScore} pts!`,
+              tone: 'emerald',
+              timestamp: Date.now(),
+            },
+          ]);
+          setScreen('playing');
+        } else if (msg.type === 'room_sync') {
+          const assignedTwin: TwinId = msg.twin;
+          const oppTwin: TwinId = assignedTwin === 'igor' ? 'grichka' : 'igor';
+          reconnectMetaRef.current = {
+            roomId: msg.roomId,
+            token: msg.token,
+            twin: assignedTwin,
+          };
+          const built = buildBoardFromPayload(
+            msg.letters,
+            msg.size,
+            msg.crabIndex,
+            msg.quantumIndex,
+            msg.raceLength
+          );
+          setMyTwin(assignedTwin);
+          setBoardSize(msg.size);
+          setRaceLength(msg.raceLength);
+          setBoard(built);
+          setRoomCode(msg.roomId);
+
+          const toFoundWords = (list: Array<{ word: string; points: number; bonuses: string[]; timestamp: number; by: TwinId }>): FoundWord[] =>
+            (list || []).map((w) => ({
+              word: w.word,
+              points: w.points,
+              basePoints: w.points,
+              bonuses: w.bonuses || [],
+              path: [],
+              timestamp: w.timestamp,
+              by: w.by,
+            }));
+
+          setPlayer1({
+            ...createInitialPlayer(assignedTwin),
+            score: msg.scores?.[assignedTwin] ?? 0,
+            words: toFoundWords(msg.words?.[assignedTwin]),
+          });
+          setPlayer2({
+            ...createInitialPlayer(oppTwin),
+            score: msg.scores?.[oppTwin] ?? 0,
+            words: toFoundWords(msg.words?.[oppTwin]),
+          });
+          setWinner(msg.winner ?? null);
+          matchStartedAtRef.current = msg.startedAt ?? null;
+          if (msg.startedAt) {
+            setElapsedSeconds(Math.max(0, Math.floor((Date.now() - msg.startedAt) / 1000)));
+          }
+          setOppStatus(msg.opponentConnected ? 'connected' : 'reconnecting');
+          setScreen(msg.opponentJoined ? 'playing' : 'waiting');
+          pushLore('RECONNECTED', 'Synced with Quantum Chamber.', 'emerald');
+          flushPendingWords();
+        } else if (msg.type === 'opponent_word') {
+          handleRemoteWord(msg);
+        } else if (msg.type === 'match_over') {
+          setWinner(msg.winner);
+        } else if (msg.type === 'rematch_start') {
+          const rebuilt = buildBoardFromPayload(
+            msg.letters,
+            boardSize,
+            msg.crabIndex,
+            msg.quantumIndex,
+            raceLength
+          );
+          setBoard(rebuilt);
+          setPlayer1((p) => createInitialPlayer(p.twin));
+          setPlayer2((p) => (p ? createInitialPlayer(p.twin) : null));
+          setWinner(null);
+          matchStartedAtRef.current = msg.startedAt || Date.now();
+          setElapsedSeconds(0);
+        } else if (msg.type === 'opponent_status') {
+          setOppStatus(msg.status === 'reconnecting' ? 'reconnecting' : 'connected');
+          if (msg.status === 'reconnecting') {
+            pushLore('SIGNAL FLICKER', 'Your rival twin is reconnecting...', 'gold');
+          } else {
+            pushLore('SIGNAL RESTORED', 'Your rival twin reconnected.', 'cyan');
+          }
+        } else if (msg.type === 'opponent_left') {
+          setOppStatus('reconnecting');
+          pushLore('CONNECTION LOST', 'Your rival twin disconnected.', 'crimson');
+        }
+      };
+    },
+    [boardSize, raceLength, clearWsTimers, cleanupWs, pushLore]
+  );
+
   // Online Room Creation
-  const handleCreateOnlineRoom = () => {
+  const handleCreateOnlineRoom = async () => {
     setWsError(null);
     cleanupWs();
 
@@ -179,71 +490,33 @@ export default function App() {
     const crabIndex = newBoard.tiles.findIndex((t) => t.special === 'crab17');
     const quantumIndex = newBoard.tiles.findIndex((t) => t.special === 'quantum');
 
-    const ws = new WebSocket(WS_URL);
-    wsRef.current = ws;
-
-    ws.onopen = () => {
-      ws.send(
-        JSON.stringify({
-          type: 'create_room',
-          twin: myTwin,
+    try {
+      setWsState('connecting');
+      const resp = await fetch(getApiUrl('/api/rooms'), {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
           size: newBoard.size,
           raceLength,
           letters: newBoard.tiles.map((t) => t.letter),
           crabIndex,
           quantumIndex,
           targetScore: newBoard.targetScore,
-        })
-      );
-    };
+        }),
+      });
 
-    ws.onerror = () => {
-      setWsError('Could not connect to Quantum Relay (ws://localhost:8081).');
-    };
-
-    ws.onmessage = (evt) => {
-      const msg = JSON.parse(evt.data);
-      if (msg.type === 'room_created') {
-        setBoard(newBoard);
-        setRoomCode(msg.roomId);
-        setPlayer1(createInitialPlayer(myTwin));
-        const oppTwin: TwinId = myTwin === 'igor' ? 'grichka' : 'igor';
-        setPlayer2(createInitialPlayer(oppTwin));
-        setWinner(null);
-        setElapsedSeconds(0);
-        setScreen('waiting');
-      } else if (msg.type === 'opponent_joined') {
-        setLoreFeed([
-          {
-            id: 'opp-join',
-            title: 'TWIN CONNECTED',
-            message: `${msg.opponentTwin.toUpperCase()} has entered the Quantum Chamber.`,
-            tone: 'cyan',
-            timestamp: Date.now(),
-          },
-        ]);
-        setScreen('playing');
-      } else if (msg.type === 'opponent_word') {
-        handleRemoteWord(msg);
-      } else if (msg.type === 'match_over') {
-        setWinner(msg.winner);
-      } else if (msg.type === 'rematch_start') {
-        const rebuilt = buildBoardFromPayload(
-          msg.letters,
-          boardSize,
-          msg.crabIndex,
-          msg.quantumIndex,
-          raceLength
-        );
-        setBoard(rebuilt);
-        setPlayer1((p) => createInitialPlayer(p.twin));
-        setPlayer2((p) => (p ? createInitialPlayer(p.twin) : null));
-        setWinner(null);
-        setElapsedSeconds(0);
-      } else if (msg.type === 'opponent_left') {
-        pushLore('CONNECTION LOST', 'Your rival twin disconnected.', 'crimson');
+      if (!resp.ok) {
+        setWsState('idle');
+        setWsError('Could not create room on Quantum Relay.');
+        return;
       }
-    };
+
+      const data = (await resp.json()) as { roomId: string };
+      connectRoomSocket(data.roomId, { twin: myTwin, localBoard: newBoard });
+    } catch {
+      setWsState('idle');
+      setWsError('Could not reach Quantum Relay.');
+    }
   };
 
   const handleJoinOnlineRoom = () => {
@@ -254,73 +527,7 @@ export default function App() {
     }
     setWsError(null);
     cleanupWs();
-
-    const ws = new WebSocket(WS_URL);
-    wsRef.current = ws;
-
-    ws.onopen = () => {
-      ws.send(JSON.stringify({ type: 'join_room', roomId: code }));
-    };
-
-    ws.onerror = () => {
-      setWsError('Could not connect to Quantum Relay (ws://localhost:8081).');
-    };
-
-    ws.onmessage = (evt) => {
-      const msg = JSON.parse(evt.data);
-      if (msg.type === 'error') {
-        setWsError(msg.message);
-        cleanupWs();
-      } else if (msg.type === 'room_joined') {
-        const assignedTwin: TwinId = msg.twin;
-        const oppTwin: TwinId = assignedTwin === 'igor' ? 'grichka' : 'igor';
-        const built = buildBoardFromPayload(
-          msg.letters,
-          msg.size,
-          msg.crabIndex,
-          msg.quantumIndex,
-          msg.raceLength
-        );
-        setMyTwin(assignedTwin);
-        setBoardSize(msg.size);
-        setRaceLength(msg.raceLength);
-        setBoard(built);
-        setRoomCode(msg.roomId);
-        setPlayer1(createInitialPlayer(assignedTwin));
-        setPlayer2(createInitialPlayer(oppTwin));
-        setWinner(null);
-        setElapsedSeconds(0);
-        setLoreFeed([
-          {
-            id: 'joined',
-            title: `ROOM ${msg.roomId}`,
-            message: `Assigned ${assignedTwin.toUpperCase()}. Race to ${built.targetScore} pts!`,
-            tone: 'emerald',
-            timestamp: Date.now(),
-          },
-        ]);
-        setScreen('playing');
-      } else if (msg.type === 'opponent_word') {
-        handleRemoteWord(msg);
-      } else if (msg.type === 'match_over') {
-        setWinner(msg.winner);
-      } else if (msg.type === 'rematch_start') {
-        const rebuilt = buildBoardFromPayload(
-          msg.letters,
-          boardSize,
-          msg.crabIndex,
-          msg.quantumIndex,
-          raceLength
-        );
-        setBoard(rebuilt);
-        setPlayer1((p) => createInitialPlayer(p.twin));
-        setPlayer2((p) => (p ? createInitialPlayer(p.twin) : null));
-        setWinner(null);
-        setElapsedSeconds(0);
-      } else if (msg.type === 'opponent_left') {
-        pushLore('CONNECTION LOST', 'Your rival twin disconnected.', 'crimson');
-      }
-    };
+    connectRoomSocket(code);
   };
 
   const handleRemoteWord = (msg: {
@@ -369,8 +576,15 @@ export default function App() {
   player1ScoreRef.current = player1.score;
   player2ScoreRef.current = player2?.score ?? 0;
 
+  const countdownMs =
+    screen === 'playing' && matchStartedAtRef.current
+      ? matchStartedAtRef.current - now
+      : 0;
+  const countdownValue = countdownMs > 0 ? Math.ceil(countdownMs / 1000) : 0;
+  const isCountingDown = countdownValue > 0;
+
   useEffect(() => {
-    if (screen !== 'playing' || mode !== 'ai' || !board || winner) return;
+    if (screen !== 'playing' || mode !== 'ai' || !board || winner || isCountingDown) return;
 
     const config = AI_DIFFICULTY_CONFIGS[difficulty];
     const usedWords = new Set<string>();
@@ -442,11 +656,6 @@ export default function App() {
             );
           }
 
-          if (nextAiScore >= board.targetScore) {
-            setWinner(prev.twin);
-            sound.bogged();
-          }
-
           return {
             ...prev,
             score: nextAiScore,
@@ -457,18 +666,16 @@ export default function App() {
           };
         });
 
-        if (nextAiScore < board.targetScore) {
-          const nextCandidate = isNextBurst ? burstQueue[0] : candidate;
-          const nextDelay = computeNextDelayMs({
-            isBurst: isNextBurst,
-            candidate: nextCandidate ?? candidate,
-            config,
-            aiScore: nextAiScore,
-            playerScore: player1ScoreRef.current,
-            targetScore: board.targetScore,
-          });
-          scheduleStep(nextDelay);
-        }
+        const nextCandidate = isNextBurst ? burstQueue[0] : candidate;
+        const nextDelay = computeNextDelayMs({
+          isBurst: isNextBurst,
+          candidate: nextCandidate ?? candidate,
+          config,
+          aiScore: nextAiScore,
+          playerScore: player1ScoreRef.current,
+          targetScore: board.totalAvailablePoints,
+        });
+        scheduleStep(nextDelay);
       }, delayMs);
     };
 
@@ -480,7 +687,7 @@ export default function App() {
       cancelled = true;
       if (timeoutId !== null) window.clearTimeout(timeoutId);
     };
-  }, [screen, mode, board, winner, difficulty, aiCandidates, pushLore]);
+  }, [screen, mode, board, winner, isCountingDown, difficulty, aiCandidates, pushLore]);
 
   // Player 1 word submission
   const handleSubmitWord = useCallback(
@@ -512,10 +719,11 @@ export default function App() {
           board.tiles
         );
 
+        const maxPoints = mode === 'solo' ? board.targetScore : board.totalAvailablePoints;
         const t = Date.now();
-        const prevStage = getSurgeryStage(player1.score / board.targetScore);
+        const prevStage = getSurgeryStage(player1.score / maxPoints);
         const nextScore = player1.score + points;
-        const nextStage = getSurgeryStage(nextScore / board.targetScore);
+        const nextStage = getSurgeryStage(nextScore / maxPoints);
 
         const newFound: FoundWord = {
           word,
@@ -561,25 +769,67 @@ export default function App() {
           );
         }
 
-        // Send over WebSocket if online
-        if (mode === 'online' && wsRef.current?.readyState === WebSocket.OPEN) {
-          wsRef.current.send(
-            JSON.stringify({
-              type: 'submit_word',
-              word,
-              points,
-              bonuses,
-            })
-          );
+        // Send over WebSocket if online (or queue if briefly reconnecting)
+        if (mode === 'online') {
+          const payload = { type: 'submit_word', word, points, bonuses };
+          if (wsRef.current?.readyState === WebSocket.OPEN) {
+            wsRef.current.send(JSON.stringify(payload));
+          } else {
+            pendingWordsRef.current.push({ word, points, bonuses });
+          }
         }
 
-        if (nextScore >= board.targetScore) {
+        if (mode === 'solo' && nextScore >= board.targetScore) {
           setWinner(player1.twin);
           sound.victory();
         }
       },
       [board, winner, player1, mode, pushLore]
   );
+
+  const isTimedMode = mode !== 'solo';
+  const durationSeconds = RACE_DURATION_SECONDS[raceLength];
+  const remainingSeconds = Math.max(0, durationSeconds - elapsedSeconds);
+  const maxBoggedPoints = board
+    ? mode === 'solo'
+      ? board.targetScore
+      : board.totalAvailablePoints
+    : 100;
+
+  // Resolve 2P timed matches when clock hits 0:00
+  useEffect(() => {
+    if (
+      screen !== 'playing' ||
+      !isTimedMode ||
+      !board ||
+      winner ||
+      isCountingDown ||
+      !matchStartedAtRef.current
+    ) {
+      return;
+    }
+    const endAt = matchStartedAtRef.current + durationSeconds * 1000;
+    const pastEndMs = now - endAt;
+    if (pastEndMs < 0) return;
+    // In online mode, give the Durable Object 1.5s to deliver match_over before local fallback
+    if (mode === 'online' && pastEndMs < 1500) return;
+
+    const p1Score = player1ScoreRef.current;
+    const p2Score = player2ScoreRef.current;
+    const result: MatchWinner =
+      p1Score > p2Score
+        ? player1.twin
+        : p2Score > p1Score
+          ? (player2?.twin ?? 'draw')
+          : 'draw';
+
+    setWinner(result);
+    if (result === player1.twin) {
+      sound.victory();
+    } else if (result !== 'draw') {
+      sound.bogged();
+    }
+  }, [screen, isTimedMode, mode, board, winner, isCountingDown, now, durationSeconds, player1.twin, player2?.twin]);
 
   const handlePlayAgain = () => {
     if (mode === 'online' && wsRef.current?.readyState === WebSocket.OPEN) {
@@ -622,16 +872,45 @@ export default function App() {
         </div>
 
         <div className="hud-actions">
+          {mode === 'online' && (screen === 'waiting' || screen === 'playing') && (
+            <div className="hud-pill text-xs">
+              <span
+                className={`inline-block w-2 h-2 rounded-full mr-1.5 ${
+                  wsState === 'connected'
+                    ? 'bg-emerald-400'
+                    : wsState === 'reconnecting' || wsState === 'connecting'
+                      ? 'bg-amber-400 animate-pulse'
+                      : 'bg-rose-400'
+                }`}
+              />
+              <span className="text-slate-300">
+                {wsState === 'connected'
+                  ? oppStatus === 'reconnecting'
+                    ? 'RIVAL RECONNECTING...'
+                    : 'LIVE'
+                  : wsState === 'reconnecting'
+                    ? 'RECONNECTING...'
+                    : 'CONNECTING...'}
+              </span>
+            </div>
+          )}
           {screen === 'playing' && board && (
             <>
               <div className="hud-pill">
-                <span className="text-slate-400">TARGET:</span>
-                <strong className="text-emerald-400">{board.targetScore} pts</strong>
-                <span className="text-slate-500 text-xs">
-                  ({board.totalAvailablePoints} avail)
+                <span className="text-slate-400">
+                  {isTimedMode ? 'MAX BOGGED:' : 'TARGET:'}
                 </span>
+                <strong className="text-emerald-400">{maxBoggedPoints} pts</strong>
               </div>
-              <div className="hud-pill font-mono">{formatTime(elapsedSeconds)}</div>
+              <div
+                className={`hud-pill font-mono ${
+                  isTimedMode && !isCountingDown && remainingSeconds <= 15
+                    ? 'text-rose-400 border-rose-500/40'
+                    : ''
+                }`}
+              >
+                {isTimedMode ? formatTime(remainingSeconds) : formatTime(elapsedSeconds)}
+              </div>
               <button
                 type="button"
                 className="btn-ghost text-xs"
@@ -757,28 +1036,30 @@ export default function App() {
               </div>
 
               <div className="config-group">
-                <label className="config-label">Target</label>
+                <label className="config-label">
+                  {mode === 'solo' ? 'Target' : 'Duration'}
+                </label>
                 <div className="seg-row">
                   <button
                     type="button"
                     className={`seg-btn ${raceLength === 'quick' ? 'active' : ''}`}
                     onClick={() => setRaceLength('quick')}
                   >
-                    Quick
+                    {mode === 'solo' ? 'Quick' : '1:00'}
                   </button>
                   <button
                     type="button"
                     className={`seg-btn ${raceLength === 'standard' ? 'active' : ''}`}
                     onClick={() => setRaceLength('standard')}
                   >
-                    Standard
+                    {mode === 'solo' ? 'Standard' : '2:00'}
                   </button>
                   <button
                     type="button"
                     className={`seg-btn ${raceLength === 'quantum' ? 'active' : ''}`}
                     onClick={() => setRaceLength('quantum')}
                   >
-                    Long
+                    {mode === 'solo' ? 'Long' : '3:00'}
                   </button>
                 </div>
               </div>
@@ -871,7 +1152,7 @@ export default function App() {
             </p>
             <div className="room-code-display">{roomCode}</div>
             <p className="text-xs text-slate-500">
-              Waiting for the other Bogdanoff to connect on {WS_URL}...
+              Waiting for the other Bogdanoff to connect...
             </p>
             <button
               type="button"
@@ -890,10 +1171,10 @@ export default function App() {
           {/* Left: Player 1 */}
           <PlayerCard
             player={player1}
-            targetScore={board.targetScore}
+            targetScore={maxBoggedPoints}
             isSelf
             isWinner={winner === player1.twin}
-            isBogged={mode !== 'solo' && winner !== null && winner !== player1.twin}
+            isBogged={mode !== 'solo' && winner !== null && winner !== 'draw' && winner !== player1.twin}
             now={now}
           />
 
@@ -902,7 +1183,8 @@ export default function App() {
             <BoggleBoard
               tiles={board.tiles}
               size={board.size}
-              disabled={winner !== null}
+              disabled={winner !== null || isCountingDown}
+              countdown={countdownValue}
               onSubmitWord={handleSubmitWord}
               feedback={feedback}
             />
@@ -930,10 +1212,10 @@ export default function App() {
           {player2 ? (
             <PlayerCard
               player={player2}
-              targetScore={board.targetScore}
+              targetScore={maxBoggedPoints}
               isOpponent
               isWinner={winner === player2.twin}
-              isBogged={winner !== null && winner !== player2.twin}
+              isBogged={winner !== null && winner !== 'draw' && winner !== player2.twin}
               now={now}
             />
           ) : (
@@ -981,10 +1263,11 @@ export default function App() {
         <MatchSummaryModal
           mode={mode}
           board={board}
+          maxPoints={maxBoggedPoints}
           player1={player1}
           player2={player2}
           winner={winner}
-          elapsedSeconds={elapsedSeconds}
+          elapsedSeconds={isTimedMode ? durationSeconds : elapsedSeconds}
           onPlayAgain={handlePlayAgain}
           onBackToLobby={handleBackToLobby}
         />

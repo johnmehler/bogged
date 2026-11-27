@@ -8,6 +8,7 @@ interface BoggleBoardProps {
   tiles: BoardTile[];
   size: BoardSize;
   disabled: boolean;
+  countdown?: number;
   onSubmitWord: (word: string, path: number[]) => void;
   feedback: { text: string; type: 'ok' | 'err' | 'lore' } | null;
 }
@@ -16,6 +17,7 @@ export const BoggleBoard: React.FC<BoggleBoardProps> = ({
   tiles,
   size,
   disabled,
+  countdown = 0,
   onSubmitWord,
   feedback,
 }) => {
@@ -270,12 +272,21 @@ export const BoggleBoard: React.FC<BoggleBoardProps> = ({
         </div>
       </div>
 
-      {/* Interactive Grid */}
-      <div
-        ref={gridRef}
-        className={`boggle-grid-shell size-${size}`}
-        style={{ transform: `rotate(${rotation}deg)` }}
-      >
+      {/* Interactive Grid (wrapped so countdown stays upright even if board is rotated) */}
+      <div className="boggle-grid-wrap">
+        {countdown > 0 && (
+          <div className="board-countdown-overlay" aria-live="polite">
+            <div key={countdown} className="board-countdown-badge">
+              <span className="board-countdown-label">SCAN BOARD — STARTING IN</span>
+              <span className="board-countdown-num">{countdown}</span>
+            </div>
+          </div>
+        )}
+        <div
+          ref={gridRef}
+          className={`boggle-grid-shell size-${size}`}
+          style={{ transform: `rotate(${rotation}deg)` }}
+        >
         {/* SVG Path Connector Overlay */}
         {selectedPath.length > 1 && (
           <svg
@@ -333,6 +344,7 @@ export const BoggleBoard: React.FC<BoggleBoardProps> = ({
               </button>
             );
           })}
+        </div>
         </div>
       </div>
     </div>

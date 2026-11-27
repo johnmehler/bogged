@@ -3,6 +3,13 @@ export type Difficulty = 'retail' | 'quantum' | 'crab17';
 export type RaceLength = 'quick' | 'standard' | 'quantum';
 export type BoardSize = 4 | 5;
 export type TwinId = 'igor' | 'grichka';
+export type MatchWinner = TwinId | 'draw';
+
+export const RACE_DURATION_SECONDS: Record<RaceLength, number> = {
+  quick: 60,
+  standard: 120,
+  quantum: 180,
+};
 
 export type TileSpecial = 'crab17' | 'quantum' | null;
 
