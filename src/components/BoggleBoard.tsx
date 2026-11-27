@@ -26,6 +26,7 @@ export const BoggleBoard: React.FC<BoggleBoardProps> = ({
   const [isDragging, setIsDragging] = useState(false);
   const [rotation, setRotation] = useState(0); // 0, 90, 180, 270
   const gridRef = useRef<HTMLDivElement>(null);
+  const dragMovedRef = useRef(false);
 
   const activeWord = selectedPath.map((idx) => tiles[idx]?.letter ?? '').join('');
 
@@ -115,26 +116,39 @@ export const BoggleBoard: React.FC<BoggleBoardProps> = ({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [disabled, typedText, selectedPath, tiles, size, onSubmitWord]);
 
-  // Global mouseup/pointerup to end drag
+  // Global mouseup/pointerup to end drag (only auto-submit if user actually dragged across tiles)
   useEffect(() => {
     const handleUp = () => {
       if (isDragging) {
+        const wasSwipeDrag = dragMovedRef.current;
+        dragMovedRef.current = false;
         setIsDragging(false);
-        const word = selectedPath.map((idx) => tiles[idx].letter).join('');
+        if (wasSwipeDrag) {
+          const word = selectedPath.map((idx) => tiles[idx].letter).join('');
           if (word.length >= 4) {
             onSubmitWord(word, selectedPath);
             setSelectedPath([]);
             setTypedText('');
           }
         }
-      };
-      window.addEventListener('pointerup', handleUp);
-      return () => window.removeEventListener('pointerup', handleUp);
-    }, [isDragging, selectedPath, tiles, onSubmitWord]);
+      }
+    };
+    const handleCancel = () => {
+      dragMovedRef.current = false;
+      setIsDragging(false);
+    };
+    window.addEventListener('pointerup', handleUp);
+    window.addEventListener('pointercancel', handleCancel);
+    return () => {
+      window.removeEventListener('pointerup', handleUp);
+      window.removeEventListener('pointercancel', handleCancel);
+    };
+  }, [isDragging, selectedPath, tiles, onSubmitWord]);
 
   const handleTilePointerDown = (idx: number) => {
     if (disabled) return;
     setTypedText('');
+    dragMovedRef.current = false;
 
     // Clicking the last tile submits the word if >= 4 letters
     if (
@@ -182,6 +196,7 @@ export const BoggleBoard: React.FC<BoggleBoardProps> = ({
       selectedPath.length >= 2 &&
       selectedPath[selectedPath.length - 2] === idx
     ) {
+      dragMovedRef.current = true;
       setSelectedPath((prev) => prev.slice(0, -1));
       return;
     }
@@ -190,6 +205,7 @@ export const BoggleBoard: React.FC<BoggleBoardProps> = ({
 
     const last = selectedPath[selectedPath.length - 1];
     if (isAdjacent(last, idx, size)) {
+      dragMovedRef.current = true;
       const next = [...selectedPath, idx];
       setSelectedPath(next);
       sound.tileSelect(next.length);
