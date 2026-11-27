@@ -30,6 +30,14 @@ import {
   scoreWordOnBoard,
 } from './game/boggle';
 import {
+  AI_DIFFICULTY_CONFIGS,
+  buildAICandidates,
+  computeNextDelayMs,
+  findBurstVariants,
+  sampleRootCandidate,
+  type AIWordCandidate,
+} from './game/ai';
+import {
   getSurgeryStage,
   PHONE_CALL_QUOTES,
   SURGERY_STAGES,
@@ -350,83 +358,129 @@ export default function App() {
     }
   };
 
-  // AI Opponent Loop
-  const aiWordsSorted = useMemo(() => {
+  // AI Opponent Loop (Frequency-weighted sampling, burst-and-decay, path friction, rubber-banding)
+  const aiCandidates = useMemo(() => {
     if (!board) return [];
-    const list = Array.from(board.validWords.values());
-    if (difficulty === 'retail') {
-      return list.sort((a, b) => a.word.length - b.word.length);
-    }
-    if (difficulty === 'crab17') {
-      return list.sort((a, b) => b.maxPossiblePoints - a.maxPossiblePoints);
-    }
-    // Quantum: mixed shuffle
-    return [...list].sort(() => Math.random() - 0.5);
-  }, [board, difficulty]);
+    return buildAICandidates(board);
+  }, [board]);
+
+  const player1ScoreRef = useRef(0);
+  const player2ScoreRef = useRef(0);
+  player1ScoreRef.current = player1.score;
+  player2ScoreRef.current = player2?.score ?? 0;
 
   useEffect(() => {
     if (screen !== 'playing' || mode !== 'ai' || !board || winner) return;
 
-    const intervalMs =
-      difficulty === 'retail' ? 4300 : difficulty === 'quantum' ? 2800 : 1850;
+    const config = AI_DIFFICULTY_CONFIGS[difficulty];
+    const usedWords = new Set<string>();
+    const burstQueue: AIWordCandidate[] = [];
+    let timeoutId: number | null = null;
+    let cancelled = false;
 
-    const timer = window.setInterval(() => {
-      setPlayer2((prev) => {
-        if (!prev || winner) return prev;
-        const already = new Set(prev.words.map((w) => w.word));
-        const pool = aiWordsSorted.filter((w) => !already.has(w.word));
-        if (pool.length === 0) return prev;
+    const pickNextAction = (): { candidate: AIWordCandidate; isNextBurst: boolean } | null => {
+      // Drain any queued morphological variants first
+      while (burstQueue.length > 0) {
+        const next = burstQueue.shift()!;
+        if (!usedWords.has(next.solved.word)) {
+          return { candidate: next, isNextBurst: burstQueue.length > 0 };
+        }
+      }
 
-        // Pick from top slice depending on difficulty
-        const sliceSize =
-          difficulty === 'retail'
-            ? Math.min(pool.length, 30)
-            : difficulty === 'quantum'
-              ? Math.min(pool.length, 25)
-              : Math.min(pool.length, 12);
-        const pick = pool[Math.floor(Math.random() * sliceSize)];
+      const pool = aiCandidates.filter((c) => !usedWords.has(c.solved.word));
+      const root = sampleRootCandidate(pool, config);
+      if (!root) return null;
+
+      const remainingAfterRoot = pool.filter((c) => c.solved.word !== root.solved.word);
+      const variants = findBurstVariants(root, remainingAfterRoot, config);
+      for (const v of variants) {
+        burstQueue.push(v);
+      }
+
+      return { candidate: root, isNextBurst: burstQueue.length > 0 };
+    };
+
+    const scheduleStep = (delayMs: number) => {
+      timeoutId = window.setTimeout(() => {
+        if (cancelled) return;
+
+        const action = pickNextAction();
+        if (!action) return;
+
+        const { candidate, isNextBurst } = action;
+        const pick = candidate.solved;
+        usedWords.add(pick.word);
+
         const scored = scoreWordOnBoard(pick.word, pick.path, board.tiles);
         const t = Date.now();
-        const nextScore = prev.score + scored.points;
+        let nextAiScore = player2ScoreRef.current + scored.points;
 
-        const found: FoundWord = {
-          word: pick.word,
-          points: scored.points,
-          basePoints: scored.basePoints,
-          bonuses: scored.bonuses,
-          path: pick.path,
-          timestamp: t,
-          by: prev.twin,
-        };
+        setPlayer2((prev) => {
+          if (!prev) return prev;
+          if (prev.words.some((w) => w.word === pick.word)) return prev;
 
-        if (scored.points >= 4 || scored.bonuses.length > 0) {
-          const quote =
-            PHONE_CALL_QUOTES[Math.floor(Math.random() * PHONE_CALL_QUOTES.length)];
-          pushLore(
-            `${prev.name.toUpperCase()}`,
-            `Injected a ${pick.word.length}-letter word (+${scored.points}p) — "${quote}"`,
-            'gold'
-          );
+          nextAiScore = prev.score + scored.points;
+          player2ScoreRef.current = nextAiScore;
+
+          const found: FoundWord = {
+            word: pick.word,
+            points: scored.points,
+            basePoints: scored.basePoints,
+            bonuses: scored.bonuses,
+            path: pick.path,
+            timestamp: t,
+            by: prev.twin,
+          };
+
+          if (scored.points >= 4 || scored.bonuses.length > 0) {
+            const quote =
+              PHONE_CALL_QUOTES[Math.floor(Math.random() * PHONE_CALL_QUOTES.length)];
+            pushLore(
+              `${prev.name.toUpperCase()}`,
+              `Injected a ${pick.word.length}-letter word (+${scored.points}p) — "${quote}"`,
+              'gold'
+            );
+          }
+
+          if (nextAiScore >= board.targetScore) {
+            setWinner(prev.twin);
+            sound.bogged();
+          }
+
+          return {
+            ...prev,
+            score: nextAiScore,
+            words: [found, ...prev.words],
+            lastSurgeAt: t,
+            onPhoneUntil:
+              scored.points >= 4 || scored.bonuses.length > 0 ? t + 2600 : prev.onPhoneUntil,
+          };
+        });
+
+        if (nextAiScore < board.targetScore) {
+          const nextCandidate = isNextBurst ? burstQueue[0] : candidate;
+          const nextDelay = computeNextDelayMs({
+            isBurst: isNextBurst,
+            candidate: nextCandidate ?? candidate,
+            config,
+            aiScore: nextAiScore,
+            playerScore: player1ScoreRef.current,
+            targetScore: board.targetScore,
+          });
+          scheduleStep(nextDelay);
         }
+      }, delayMs);
+    };
 
-        if (nextScore >= board.targetScore) {
-          setWinner(prev.twin);
-          sound.bogged();
-        }
+    const [initMin, initMax] = config.initialDelayMs;
+    const initialDelay = Math.round(initMin + Math.random() * (initMax - initMin));
+    scheduleStep(initialDelay);
 
-        return {
-          ...prev,
-          score: nextScore,
-          words: [found, ...prev.words],
-          lastSurgeAt: t,
-          onPhoneUntil:
-            scored.points >= 4 || scored.bonuses.length > 0 ? t + 2600 : prev.onPhoneUntil,
-        };
-      });
-    }, intervalMs);
-
-    return () => clearInterval(timer);
-  }, [screen, mode, board, winner, difficulty, aiWordsSorted, pushLore]);
+    return () => {
+      cancelled = true;
+      if (timeoutId !== null) window.clearTimeout(timeoutId);
+    };
+  }, [screen, mode, board, winner, difficulty, aiCandidates, pushLore]);
 
   // Player 1 word submission
   const handleSubmitWord = useCallback(
